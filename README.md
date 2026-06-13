@@ -77,7 +77,7 @@ Every engineering decision in this repo is a direct response to one of these req
 ```bash
 # 1. Clone the repo
 git clone https://github.com/kuldeepstechwork/fintech-ledger-platform
-cd djangopotgress
+cd fintech-ledger-platform
 
 # 2. Set up Python environment
 pyenv virtualenv 3.11.9 fintech-ledger
@@ -146,7 +146,7 @@ curl -s -X POST http://localhost:8000/api/v1/transactions/ \
 ## Repository layout
 
 ```
-djangopotgress/
+fintech-ledger-platform/
 ├── ledger/                          # Django app — all payments logic
 │   ├── models.py                    # Account, Transaction, IdempotencyKey, AuditLog
 │   ├── services.py                  # create_payment() — all business logic here
