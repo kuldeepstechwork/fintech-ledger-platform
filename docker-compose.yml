@@ -1,0 +1,96 @@
+version: '3.9'
+
+# ─── Weekend 1 & 2 combined compose ─────────────────────────────────────────
+# Services:
+#   db-primary   — Postgres 16 primary (writes)
+#   db-replica   — Postgres 16 replica (reads; seeded via pg_basebackup in prod;
+#                  here we use a second container with the same schema as a demo)
+#   pgbouncer    — connection pooler (transaction mode) in front of primary
+#   minio        — S3-compatible WAL archive target (Weekend 5)
+
+services:
+  db-primary:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: payments_db
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      # Enable WAL archiving (Weekend 5 — pre-configured now)
+      POSTGRES_INITDB_ARGS: "--wal-segsize=16"
+    command: >
+      postgres
+        -c wal_level=replica
+        -c archive_mode=on
+        -c archive_command='test ! -f /wal_archive/%f && cp %p /wal_archive/%f'
+        -c max_wal_senders=5
+        -c hot_standby=on
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata_primary:/var/lib/postgresql/data
+      - wal_archive:/wal_archive
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  db-replica:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: payments_db
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    # In production this would run pg_basebackup + streaming replication.
+    # For demo purposes we use the same schema seeded from migrations.
+    ports:
+      - "5433:5432"
+    volumes:
+      - pgdata_replica:/var/lib/postgresql/data
+    depends_on:
+      db-primary:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  pgbouncer:
+    image: bitnami/pgbouncer:latest
+    environment:
+      POSTGRESQL_HOST: db-primary
+      POSTGRESQL_PORT: 5432
+      POSTGRESQL_USERNAME: postgres
+      POSTGRESQL_PASSWORD: postgres
+      POSTGRESQL_DATABASE: payments_db
+      PGBOUNCER_DATABASE: payments_db
+      PGBOUNCER_POOL_MODE: transaction
+      PGBOUNCER_MAX_CLIENT_CONN: 1000
+      PGBOUNCER_DEFAULT_POOL_SIZE: 25
+      PGBOUNCER_MIN_POOL_SIZE: 5
+      PGBOUNCER_RESERVE_POOL_SIZE: 5
+      PGBOUNCER_RESERVE_POOL_TIMEOUT: 5
+    ports:
+      - "6432:6432"
+    depends_on:
+      db-primary:
+        condition: service_healthy
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+
+volumes:
+  pgdata_primary:
+  pgdata_replica:
+  wal_archive:
+  minio_data:
