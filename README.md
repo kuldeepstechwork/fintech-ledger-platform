@@ -76,7 +76,7 @@ Every engineering decision in this repo is a direct response to one of these req
 
 ```bash
 # 1. Clone the repo
-git clone https://github.com/your-username/djangopotgress
+git clone https://github.com/kuldeepstechwork/fintech-ledger-platform
 cd djangopotgress
 
 # 2. Set up Python environment
