@@ -99,6 +99,102 @@ The `Heap Fetches: 0` means the visibility map confirmed all matching rows are v
 
 ---
 
+## How the Planner Decides: Statistics and Cost Model
+
+Understanding *why* the planner chose a plan — not just that it did — is what lets you fix a bad plan without guessing. The chain is: `pg_statistic` → cost estimates → plan choice → visible in EXPLAIN ANALYZE.
+
+### Step 1: Column Statistics (`pg_statistic`)
+
+Postgres maintains a statistics catalog (`pg_statistic`, readable via `pg_stats`) for every indexed column. After `ANALYZE` runs (manually or triggered by autovacuum), Postgres samples the table and records:
+
+| Statistic | What it is | How the planner uses it |
+|---|---|---|
+| `n_distinct` | Count of distinct values (`-1.0` means unique) | Estimates how many rows match `account_id = $1` |
+| `most_common_vals` | Top N values by frequency | For common values, gives an exact row-count estimate |
+| `histogram_bounds` | Bucket boundaries for range queries | Estimates rows matching `created_at >= NOW() - INTERVAL '30 days'` |
+| `correlation` | How physically ordered the column is on disk | Affects whether random or sequential I/O cost applies to an index scan |
+| `null_frac` | Fraction of NULLs | Reduces the estimated row count for `IS NOT NULL` predicates |
+
+The number of histogram buckets is controlled by `default_statistics_target` (default: 100). For high-cardinality columns like `account_id`, increasing this to 500 gives the planner finer-grained selectivity estimates.
+
+Check the current statistics for our query columns:
+
+```sql
+SELECT attname, n_distinct, correlation, null_frac,
+       array_length(most_common_vals::text[], 1) AS mcv_count,
+       array_length(histogram_bounds::text[], 1) AS histogram_buckets
+FROM pg_stats
+WHERE tablename = 'transactions'
+  AND attname IN ('account_id', 'created_at', 'status', 'amount');
+```
+
+### Step 2: The Cost Model
+
+Every plan node has an **estimated cost** — a dimensionless number representing "units of work." The planner picks the plan with the lowest total cost. The key GUCs (Grand Unified Configuration parameters) that drive this:
+
+| GUC | Default | Meaning |
+|---|---|---|
+| `seq_page_cost` | 1.0 | Cost per sequential page read (the baseline unit) |
+| `random_page_cost` | 4.0 | Cost per random page read — 4× sequential by default |
+| `cpu_tuple_cost` | 0.01 | Cost to process one row |
+| `cpu_index_tuple_cost` | 0.005 | Cost to process one index entry |
+| `effective_cache_size` | 4GB | How much OS + Postgres cache the planner assumes exists |
+
+**The critical one for index decisions: `random_page_cost`.**
+
+A Seq Scan reads pages sequentially (`pages × seq_page_cost`). An Index Scan reads index pages then random heap pages (`index_pages × seq_page_cost + matching_heap_pages × random_page_cost`). At the default `random_page_cost = 4.0`, the planner breaks even between a Seq Scan and an Index Scan at roughly 5–10% selectivity — if more than ~10% of rows match, it considers seq scan cheaper. On SSDs, random I/O is ≈1.1× sequential, not 4×. The break-even drops below 1% selectivity, and the planner becomes far more willing to use indexes. **Setting `random_page_cost = 1.1` on SSD storage is one of the highest-leverage single-line config changes you can make.**
+
+**`effective_cache_size`** tells the planner how much data fits in the combined OS buffer cache + PostgreSQL shared buffers. If the planner believes the relevant pages are likely cached, it reduces the effective random I/O penalty. For a server with 32GB RAM and `shared_buffers = 8GB`, set `effective_cache_size = 24GB` (the remaining RAM the OS can use as page cache). This value is not a memory allocation — it is a hint to the cost model only.
+
+### Step 3: Estimated vs Actual Rows — The Key Diagnostic
+
+The estimates → actuals divergence in EXPLAIN ANALYZE output is the single most useful diagnostic for a bad plan:
+
+```
+Index Scan using idx_txn_account_created_at on transactions_2026_06
+  Index Cond: ((account_id = '3f2a...') AND (created_at >= ...))
+  rows=50 (estimated)    Actual Rows: 48,291    ← stale statistics
+  Execution Time: 3,840ms
+```
+
+When the planner estimates 50 rows but 48,291 are returned, the planner chose an Index Scan because it thought the query was highly selective. In reality it looped 48,241 extra times, each fetching a random heap page — slower than a Seq Scan would have been.
+
+**Root cause:** statistics were captured when the account had 50 rows. Since then, 48,000 more rows were inserted. `ANALYZE` has not run. The planner's `most_common_vals` and `histogram_bounds` for `account_id` are stale.
+
+**How to confirm:** run `ANALYZE transactions;` then repeat `EXPLAIN ANALYZE`. If the estimates now align with actuals, the root cause was stale statistics. If estimates are still wrong after ANALYZE, the column may need a higher `statistics_target`.
+
+**How to fix for this workload:**
+
+```sql
+-- Finer histograms for account_id (high cardinality, dominant filter column)
+ALTER TABLE transactions ALTER COLUMN account_id SET STATISTICS 500;
+
+-- Finer histograms globally (affects new ANALYZE runs)
+ALTER SYSTEM SET default_statistics_target = 500;
+SELECT pg_reload_conf();
+
+ANALYZE transactions;
+```
+
+### Recommended settings for this stack (SSD, payments workload)
+
+```sql
+-- postgresql.conf (or ALTER SYSTEM SET ... ; SELECT pg_reload_conf();)
+random_page_cost = 1.1          -- SSD: random I/O ≈ sequential I/O
+effective_cache_size = '24GB'   -- 75% of RAM on a 32GB server
+default_statistics_target = 500 -- finer histograms for high-cardinality columns
+```
+
+After applying, run:
+
+```bash
+python manage.py explain_query --account-id <uuid> --label post-planner-tuning --show-stats
+```
+
+The `--show-stats` flag dumps the current `pg_stats` snapshot alongside the plan so you can see the selectivity estimates the planner used and verify they match reality.
+
+---
+
 ## Why not a single "do everything" index?
 
 Adding all columns to the index key would:
